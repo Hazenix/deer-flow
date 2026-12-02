@@ -221,7 +221,7 @@ async def list_thread_inputs(thread_id: str, request: Request):
             items.append(_worker_input_receipt(item, run, key, consuming_run, cancelled))
         return {"items": items, "active_run_id": active}
     store = _store(request)
-    rows = await store.list_input_runs(thread_id, user_id=user_id)
+    rows = await store.list_input_runs_for_poll(thread_id, user_id=user_id)
     items = []
     for row in reversed(rows):
         inputs = RunInputs(store, row["run_id"], user_id)

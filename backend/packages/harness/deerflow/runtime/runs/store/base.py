@@ -136,6 +136,11 @@ class RunStore(abc.ABC):
         """
         raise NotImplementedError("Run inputs are unavailable in this store")
 
+    async def list_input_runs_for_poll(self, thread_id, *, user_id=None, limit=10):
+        """Return only the run fields needed to build Web input receipts."""
+        rows = await self.list_input_runs(thread_id, user_id=user_id, limit=limit)
+        return [{key: row.get(key) for key in ("run_id", "status", "stop_reason", "run_inputs")} for row in rows]
+
     async def active_input_run(self, thread_id, *, user_id=None):
         raise NotImplementedError("Run inputs are unavailable in this store")
 

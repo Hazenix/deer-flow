@@ -40,6 +40,63 @@ async def test_active_input_run_orders_legacy_rows_without_the_active_run_index(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_list_input_runs_for_poll_projects_fields_without_changing_full_run_listing(tmp_path, backend):
+    from uuid import uuid4
+
+    from support.postgres import asyncpg_test_url
+
+    from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+    from deerflow.persistence.run.model import RunRow
+
+    if backend == "postgres":
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI (run input polling projection on PostgreSQL)")
+        schema = f"input_poll_{uuid4().hex}"
+        engine = create_async_engine(asyncpg_test_url(uri), connect_args=build_asyncpg_connect_args(schema))
+    else:
+        schema = None
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'input-poll.db'}")
+    try:
+        async with engine.begin() as connection:
+            if schema:
+                await connection.execute(sa.text(f'CREATE SCHEMA "{schema}"'))
+            await connection.run_sync(Base.metadata.create_all)
+            for run_id, day, user_id, thread_id, items in [
+                ("old", 1, USER_ID, "thread", [{"id": "first"}]),
+                ("new", 2, USER_ID, "thread", [{"id": "second"}]),
+                ("empty", 3, USER_ID, "thread", []),
+                ("foreign", 4, "other-user", "thread", [{"id": "private"}]),
+                ("other-thread", 5, USER_ID, "elsewhere", [{"id": "elsewhere"}]),
+            ]:
+                await connection.execute(
+                    RunRow.__table__.insert().values(
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                        status="success",
+                        created_at=datetime(2026, 1, day, tzinfo=UTC),
+                        run_inputs_json={"closed": True, "items": items},
+                        kwargs_json={"request": "large request body must stay out of polling"},
+                    )
+                )
+        store = RunRepository(async_sessionmaker(engine, expire_on_commit=False))
+        full_rows = await store.list_input_runs("thread", user_id=USER_ID)
+        poll_rows = await store.list_input_runs_for_poll("thread", user_id=USER_ID)
+        assert [row["run_id"] for row in poll_rows] == ["new", "old"]
+        assert poll_rows == [{key: row.get(key) for key in ("run_id", "status", "stop_reason", "run_inputs")} for row in full_rows]
+        assert all("kwargs" in row for row in full_rows)
+        assert all(set(row) == {"run_id", "status", "stop_reason", "run_inputs"} for row in poll_rows)
+        assert await store.list_input_runs_for_poll("thread", user_id=USER_ID, limit=1) == poll_rows[:1]
+    finally:
+        if schema:
+            async with engine.begin() as connection:
+                await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_input_migration_preserves_existing_runs_on_upgrade_and_rollback(tmp_path):
     from deerflow.persistence import bootstrap
     from deerflow.persistence.run.model import RunRow
@@ -524,7 +581,7 @@ async def test_list_thread_inputs_keeps_retryable_inputs_ahead_of_terminal_recei
     rows = list(reversed(later_rows)) + [failed_row]
 
     class _FakeStore:
-        async def list_input_runs(self, thread_id, *, user_id):
+        async def list_input_runs_for_poll(self, thread_id, *, user_id):
             return rows
 
         async def active_input_run(self, thread_id, *, user_id):
@@ -561,7 +618,7 @@ async def test_list_thread_inputs_starves_receipts_when_all_inputs_are_unresolve
     ]
 
     class _FakeStore:
-        async def list_input_runs(self, thread_id, *, user_id):
+        async def list_input_runs_for_poll(self, thread_id, *, user_id):
             return rows
 
         async def active_input_run(self, thread_id, *, user_id):
